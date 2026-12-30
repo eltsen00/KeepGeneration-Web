@@ -36,8 +36,8 @@ WORKDIR /app
 COPY --from=builder /install /usr/local
 COPY . /app
 
-# 非root用户运行更安全，并仅授予静态目录属主权限
-RUN useradd -m appuser && mkdir -p static/uploads static/output && chown -R appuser:appuser /app/static
+# 非root用户运行更安全，并仅授予静态目录与缓存目录属主权限
+RUN useradd -m appuser && mkdir -p static/uploads static/output .keepsultan_cache && chown -R appuser:appuser /app/static /app/.keepsultan_cache
 USER appuser
 
 # 环境变量配置
