@@ -36,11 +36,8 @@ WORKDIR /app
 COPY --from=builder /install /usr/local
 COPY . /app
 
-# 创建上传目录
-RUN mkdir -p static/uploads static/output && chmod -R 777 static
-
-# 非root用户运行更安全
-RUN useradd -m appuser
+# 非root用户运行更安全，并仅授予静态目录属主权限
+RUN useradd -m appuser && mkdir -p static/uploads static/output && chown -R appuser:appuser /app/static
 USER appuser
 
 # 环境变量配置

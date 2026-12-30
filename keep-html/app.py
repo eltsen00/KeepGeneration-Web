@@ -1,18 +1,23 @@
 import os
+import re
 import threading
 import time
 import uuid
-from flask import Flask, render_template, request, send_file, url_for, jsonify
+from flask import Flask, render_template, request, send_from_directory, abort, url_for, jsonify
 from datetime import datetime
 from PIL import Image
 from KeepSultan import KeepSultanApp, KeepConfig, NumberRange, TimeRange
 
+# 防止 Pillow 解压炸弹（限制最大像素数约 1600 万像素 / 4000x4000）
+Image.MAX_IMAGE_PIXELS = 16_000_000
+MAX_IMAGE_DIMENSION = 4096
+RESULT_FILENAME_RE = re.compile(r'^result_[0-9a-f]{32}\.png$')
+
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev_fallback_secret_key_change_me')
-app.config['SECRET_KEY'] = 'your_secret_key'
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or os.urandom(32).hex()
 app.config['UPLOAD_FOLDER'] = 'static/uploads'
 app.config['OUTPUT_FOLDER'] = 'static/output'
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB限制
+app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024  # 5MB限制
 app.config['FILE_MAX_AGE_SECONDS'] = int(os.environ.get('FILE_MAX_AGE_SECONDS', 1 * 60 * 60))
 app.config['CLEANUP_INTERVAL_SECONDS'] = int(os.environ.get('CLEANUP_INTERVAL_SECONDS', 30 * 60))
 
@@ -110,14 +115,16 @@ def handle_upload(field_name: str, file_type: str) -> str|None:
     file = request.files[field_name]
     if file.filename == '' or file.filename is None:
         return None
-    if file and allowed_file(file.filename):
-        img = Image.open(file.stream)
-        img = img.convert("RGBA")
+    if not allowed_file(file.filename):
+        raise ValueError("不支持的图片格式，仅允许 png/jpg/jpeg/webp")
+    with Image.open(file.stream) as img:
+        if img.width > MAX_IMAGE_DIMENSION or img.height > MAX_IMAGE_DIMENSION:
+            raise ValueError(f"图片分辨率过大（单边不可超过 {MAX_IMAGE_DIMENSION}px）")
+        rgba = img.convert("RGBA")
         filename = f"{file_type}_{uuid.uuid4().hex}.png"
         save_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        img.save(save_path, format="PNG")
+        rgba.save(save_path, format="PNG")
         return save_path
-    return None
 
 def allowed_file(filename: str) -> bool:
     return '.' in filename and \
@@ -150,6 +157,8 @@ def generate_image(template_path: str, map_path: str, avatar_path: str, params: 
 
 @app.route('/api/generate', methods=['POST'])
 def api_generate():
+    map_uploaded_path = None
+    avatar_uploaded_path = None
     try:
         # 处理文件上传
         map_uploaded_path = handle_upload('custom_map', 'map')
@@ -171,12 +180,11 @@ def api_generate():
         else:
             avatar_path = DEFAULT_AVATAR
 
-        # 获取表单参数
-        # 更加严谨的空值判断与清除空白符
-        def get_val(key, default):
+        # 获取表单参数（严格去空白并限制文本长度）
+        def get_val(key, default, max_len=64):
             val = request.form.get(key)
             if val is not None:
-                val = val.strip()
+                val = val.strip()[:max_len]
             return val if val else default
 
         form_data = {
@@ -212,8 +220,8 @@ def api_generate():
             ]
         }
 
-        # 生成图片
-        output_filename = f"result_{datetime.now().strftime('%Y%m%d%H%M%S')}.png"
+        # 使用不可预测的随机 UUID 文件名，避免隐私窥探与并发覆盖
+        output_filename = f"result_{uuid.uuid4().hex}.png"
         output_path = os.path.join(app.config['OUTPUT_FOLDER'], output_filename)
         
         generate_image(
@@ -230,13 +238,27 @@ def api_generate():
             "download_url": url_for('download', filename=output_filename)
         })
 
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    except (ValueError, Image.DecompressionBombError) as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception:
+        app.logger.exception("Failed to generate Keep screenshot")
+        return jsonify({"success": False, "error": "生成失败，请检查输入参数或图片格式"}), 500
+    finally:
+        # 立即清理临时上传图片，避免占盘或残留用户隐私
+        for tmp_path in (map_uploaded_path, avatar_uploaded_path):
+            if tmp_path and os.path.isfile(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 @app.route('/download/<filename>', methods=['GET'])
 def download(filename):
-    return send_file(
-        os.path.join(app.config['OUTPUT_FOLDER'], filename),
+    if not RESULT_FILENAME_RE.match(filename):
+        abort(404)
+    return send_from_directory(
+        app.config['OUTPUT_FOLDER'],
+        filename,
         as_attachment=True,
         download_name=f"keep_result_{datetime.now().strftime('%Y%m%d')}.png"
     )
